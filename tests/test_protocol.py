@@ -8,7 +8,7 @@ import struct
 
 import pytest
 
-from common.config import DEFAULT_LIST_LIMIT, MAX_JSON_FRAME
+from common.config import DEFAULT_LIST_LIMIT, MAX_JSON_FRAME, MAX_PDF_CHUNK
 from common.protocol import (
     FrameTooLargeError,
     IncompleteFrameError,
@@ -19,6 +19,8 @@ from common.protocol import (
     read_json_async,
     recv_frame_sync,
     recv_json_sync,
+    sanitize_filename,
+    send_frame_sync,
     send_json_sync,
     validate_limit,
     write_json_async,
@@ -159,3 +161,63 @@ def test_validate_limit_rejects_invalid_values(raw: object) -> None:
 def test_normalize_peer_address(peer: tuple[object, ...] | None, expected: tuple[str, int]) -> None:
     """normalize_peer_address handles 4-tuple IPv6, IPv4-mapped addresses, and IPv4."""
     assert normalize_peer_address(peer) == expected
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("report.pdf", "report.pdf"),
+        ("dir/sub/report.pdf", "report.pdf"),
+        ("../ok.pdf", "ok.pdf"),
+        ("a" * 251 + ".pdf", "a" * 251 + ".pdf"),
+    ],
+)
+def test_sanitize_filename_accepts_and_strips_paths(raw: str, expected: str) -> None:
+    """sanitize_filename reduces paths to base name and accepts up to 255 characters."""
+    assert sanitize_filename(raw) == expected
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        None,
+        123,
+        "",
+        "   ",
+        ".",
+        "..",
+        "/",
+        "dir/",
+        "dir/.",
+        "dir/..",
+        "a" * 252 + ".pdf",
+        "bad\x00.pdf",
+        "bad\n.pdf",
+        "bad\r.pdf",
+        "bad\t.pdf",
+        "bad\x1f.pdf",
+        "bad\x7f.pdf",
+        "bad\x85.pdf",
+    ],
+)
+def test_sanitize_filename_rejects_invalid_inputs(raw: object) -> None:
+    """sanitize_filename rejects non-strings, empty/relative names, >255 chars, and controls."""
+    with pytest.raises(ValueError, match="filename"):
+        sanitize_filename(raw)
+
+
+def test_send_frame_sync_binary_eof_and_oversized() -> None:
+    """send_frame_sync sends binary chunks, zero-length EOF frames, and rejects oversized ones."""
+    left, right = socket.socketpair()
+    try:
+        send_frame_sync(left, b"%PDF-1.7", max_length=MAX_PDF_CHUNK)
+        send_frame_sync(left, b"", max_length=MAX_PDF_CHUNK)
+
+        assert recv_frame_sync(right, max_length=MAX_PDF_CHUNK) == b"%PDF-1.7"
+        assert recv_frame_sync(right, max_length=MAX_PDF_CHUNK) == b""
+
+        with pytest.raises(FrameTooLargeError):
+            send_frame_sync(left, b"x" * 17, max_length=16)
+    finally:
+        left.close()
+        right.close()

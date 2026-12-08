@@ -7,10 +7,12 @@ import ipaddress
 import json
 import socket
 import struct
+from pathlib import Path
 from typing import Any
 
 from common.config import (
     IDLE_TIMEOUT,
+    MAX_FILENAME_LENGTH,
     MAX_JSON_FRAME,
     MAX_LIMIT,
     MIN_LIMIT,
@@ -91,6 +93,11 @@ def recv_json_sync(sock: socket.socket, max_length: int = MAX_JSON_FRAME) -> dic
     return _decode_json_object(raw)
 
 
+def send_frame_sync(sock: socket.socket, payload: bytes, max_length: int) -> None:
+    """Encode and send a raw binary frame on a blocking socket."""
+    sock.sendall(encode_frame(payload, max_length=max_length))
+
+
 def send_json_sync(
     sock: socket.socket,
     payload: dict[str, Any],
@@ -158,6 +165,24 @@ def validate_limit(value: Any, default: int) -> int:
     if not MIN_LIMIT <= value <= MAX_LIMIT:
         raise ValueError(f"limit must be between {MIN_LIMIT} and {MAX_LIMIT}")
     return value
+
+
+def sanitize_filename(value: Any) -> str:
+    """Reduce a filename to a safe base name within length and character bounds."""
+    if not isinstance(value, str):
+        raise ValueError("filename must be a non-empty string")
+    if any(ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F for ch in value):
+        raise ValueError("filename contains control characters")
+    raw_tail = value.replace("\\", "/").rsplit("/", 1)[-1]
+    if raw_tail in ("", ".", ".."):
+        raise ValueError("filename must not be empty or relative")
+
+    name = Path(value).name
+    if not name or not name.strip() or name in (".", "..") or len(name) > MAX_FILENAME_LENGTH:
+        raise ValueError(
+            f"filename base name must be 1..{MAX_FILENAME_LENGTH} non-whitespace characters"
+        )
+    return name
 
 
 def normalize_peer_address(peer: tuple[Any, ...] | None) -> tuple[str, int]:

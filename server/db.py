@@ -55,16 +55,101 @@ def open_readonly_connection(db_path: Path, timeout: float = 5.0) -> sqlite3.Con
     return conn
 
 
+_DOCUMENT_SELECT = (
+    "SELECT doc_id, filename, lang, status, total_pages, error_message, created_at FROM documents"
+)
+
+
+def _row_to_document_dict(row: sqlite3.Row) -> dict[str, Any]:
+    """Convert a SQLite documents row into the wire-protocol document dictionary."""
+    return {
+        "doc_id": int(row["doc_id"]),
+        "filename": str(row["filename"]),
+        "lang": str(row["lang"]),
+        "doc_status": str(row["status"]),
+        "total_pages": int(row["total_pages"]),
+        "error_message": row["error_message"],
+        "created_at": str(row["created_at"]),
+    }
+
+
+def get_document(db_path: Path, doc_id: int) -> dict[str, Any] | None:
+    """Return a single registered document by doc_id from read-only SQLite, or None."""
+    query = f"{_DOCUMENT_SELECT} WHERE doc_id = ? LIMIT 1"
+    with contextlib.closing(open_readonly_connection(db_path)) as conn:
+        row = conn.execute(query, (doc_id,)).fetchone()
+    return _row_to_document_dict(row) if row is not None else None
+
+
+def find_active_document(
+    conn: sqlite3.Connection,
+    sha256: str,
+    lang: str,
+) -> dict[str, Any] | None:
+    """Find an active (non-FAILED) document matching (sha256, lang)."""
+    row = conn.execute(
+        """
+        SELECT doc_id, status, total_pages
+        FROM documents
+        WHERE sha256 = ? AND lang = ? AND status != 'FAILED'
+        LIMIT 1
+        """,
+        (sha256, lang),
+    ).fetchone()
+    if row is None:
+        return None
+    return {
+        "doc_id": int(row["doc_id"]),
+        "doc_status": str(row["status"]),
+        "total_pages": int(row["total_pages"]),
+    }
+
+
+def insert_processing_document(
+    conn: sqlite3.Connection,
+    filename: str,
+    sha256: str,
+    lang: str,
+    total_pages: int,
+    created_at: str,
+) -> int:
+    """Insert a new PROCESSING document row and return its generated doc_id."""
+    cursor = conn.execute(
+        """
+        INSERT INTO documents (
+            filename, sha256, lang, status, total_pages, chord_task_id, error_message, created_at
+        )
+        VALUES (?, ?, ?, 'PROCESSING', ?, NULL, NULL, ?)
+        """,
+        (filename, sha256, lang, total_pages, created_at),
+    )
+    conn.commit()
+    assert cursor.lastrowid is not None
+    return int(cursor.lastrowid)
+
+
+def set_document_chord_task_id(conn: sqlite3.Connection, doc_id: int, chord_task_id: str) -> None:
+    """Persist the dispatched Celery chord_task_id for a PROCESSING document."""
+    conn.execute(
+        "UPDATE documents SET chord_task_id = ? WHERE doc_id = ?",
+        (chord_task_id, doc_id),
+    )
+    conn.commit()
+
+
+def delete_document(conn: sqlite3.Connection, doc_id: int) -> None:
+    """Delete a document row during rollback after failed dispatch."""
+    conn.execute("DELETE FROM documents WHERE doc_id = ?", (doc_id,))
+    conn.commit()
+
+
 def list_documents(
     db_path: Path,
     status: str | None = None,
     limit: int = DEFAULT_LIST_LIMIT,
 ) -> list[dict[str, Any]]:
     """Return registered documents ordered by doc_id DESC from read-only SQLite."""
-    query = (
-        "SELECT doc_id, filename, lang, status, total_pages, error_message, created_at "
-        "FROM documents"
-    )
+    query = _DOCUMENT_SELECT
     params: list[Any] = []
     if status is not None:
         query += " WHERE status = ?"
@@ -75,15 +160,4 @@ def list_documents(
     with contextlib.closing(open_readonly_connection(db_path)) as conn:
         rows = conn.execute(query, params).fetchall()
 
-    return [
-        {
-            "doc_id": int(row["doc_id"]),
-            "filename": str(row["filename"]),
-            "lang": str(row["lang"]),
-            "doc_status": str(row["status"]),
-            "total_pages": int(row["total_pages"]),
-            "error_message": row["error_message"],
-            "created_at": str(row["created_at"]),
-        }
-        for row in rows
-    ]
+    return [_row_to_document_dict(row) for row in rows]

@@ -8,7 +8,16 @@ from pathlib import Path
 
 import pytest
 
-from server.db import init_database, list_documents, open_readonly_connection
+from server.db import (
+    delete_document,
+    find_active_document,
+    get_document,
+    init_database,
+    insert_processing_document,
+    list_documents,
+    open_readonly_connection,
+    set_document_chord_task_id,
+)
 
 
 def _insert_doc(
@@ -124,3 +133,61 @@ def test_list_documents_readonly_ordering_filter_and_limit(tmp_path: Path) -> No
 
     failed_only = list_documents(db_path, status="FAILED")
     assert [doc["filename"] for doc in failed_only] == ["b.pdf"]
+
+
+def test_document_lifecycle_helpers_and_readonly_get_document(tmp_path: Path) -> None:
+    """Write helpers insert/update/delete documents and get_document reads via ?mode=ro."""
+    db_path = tmp_path / "index.db"
+    with contextlib.closing(init_database(db_path)) as conn:
+        assert get_document(db_path, 999) is None
+
+        doc_id = insert_processing_document(
+            conn,
+            filename="scan.pdf",
+            sha256="deadbeef",
+            lang="spa",
+            total_pages=4,
+            created_at="2026-12-08T10:00:00Z",
+        )
+        assert doc_id == 1
+
+        active_spa = find_active_document(conn, "deadbeef", "spa")
+        assert active_spa == {"doc_id": 1, "doc_status": "PROCESSING", "total_pages": 4}
+        assert find_active_document(conn, "deadbeef", "eng") is None
+
+        set_document_chord_task_id(conn, doc_id, "chord-xyz")
+        row = conn.execute(
+            "SELECT chord_task_id FROM documents WHERE doc_id = ?",
+            (doc_id,),
+        ).fetchone()
+        assert row is not None
+        assert row["chord_task_id"] == "chord-xyz"
+
+        fetched = get_document(db_path, doc_id)
+        assert fetched == {
+            "doc_id": 1,
+            "filename": "scan.pdf",
+            "lang": "spa",
+            "doc_status": "PROCESSING",
+            "total_pages": 4,
+            "error_message": None,
+            "created_at": "2026-12-08T10:00:00Z",
+        }
+
+        failed_id = insert_processing_document(
+            conn,
+            filename="broken.pdf",
+            sha256="cafe01",
+            lang="eng",
+            total_pages=2,
+            created_at="2026-12-08T10:01:00Z",
+        )
+        conn.execute(
+            "UPDATE documents SET status = 'FAILED', error_message = 'boom' WHERE doc_id = ?",
+            (failed_id,),
+        )
+        conn.commit()
+        assert find_active_document(conn, "cafe01", "eng") is None
+
+        delete_document(conn, doc_id)
+        assert get_document(db_path, doc_id) is None
