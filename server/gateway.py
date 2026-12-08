@@ -19,6 +19,7 @@ from common.config import (
     DB_READY_TIMEOUT,
     DEFAULT_LIST_LIMIT,
     DEFAULT_MAX_UPLOADS,
+    DEFAULT_SEARCH_LIMIT,
     IDLE_TIMEOUT,
     INDEXER_JOIN_TIMEOUT,
     MAX_PDF_CHUNK,
@@ -44,7 +45,7 @@ from common.protocol import (
     write_json_async,
 )
 from server.backend import OcrBackend
-from server.db import get_document, list_documents
+from server.db import get_document, list_documents, search_pages
 from server.indexer import IngestRequest, run_indexer
 
 logger = logging.getLogger(__name__)
@@ -233,6 +234,8 @@ class Gateway:
             return await self._handle_ingest(request, reader, writer, peer)
         if op == "STATUS":
             return await self._handle_status(request, peer)
+        if op == "SEARCH":
+            return await self._handle_search(request, peer)
         if op == "LIST":
             return await self._handle_list(request, peer)
         return make_error_response("invalid_request", f"Unsupported operation: {op!r}")
@@ -413,6 +416,32 @@ class Gateway:
         logger.debug("STATUS from %s doc_id=%s status=%s", peer, doc_id, doc_status)
         return {"status": "ok", **doc, "done_pages": done_pages}
 
+    async def _handle_search(
+        self,
+        request: dict[str, Any],
+        peer: str,
+    ) -> dict[str, Any]:
+        """Handle read-only FTS5 SEARCH directly against SQLite WAL."""
+        raw_query = request.get("query")
+        if not isinstance(raw_query, str):
+            return make_error_response("invalid_request", "query must be a string")
+
+        try:
+            limit = validate_limit(request.get("limit"), DEFAULT_SEARCH_LIMIT)
+        except ValueError as exc:
+            return make_error_response("invalid_request", str(exc))
+
+        try:
+            results = await asyncio.to_thread(search_pages, self.db_path, raw_query, limit)
+        except ValueError as exc:
+            return make_error_response("invalid_request", str(exc))
+        except sqlite3.Error:
+            logger.exception("Failed to execute SQLite FTS5 search")
+            return make_error_response("internal_error", "Failed to search documents")
+
+        logger.info("SEARCH from %s returned %d hits", peer, len(results))
+        return {"status": "ok", "results": results}
+
     async def _handle_list(
         self,
         request: dict[str, Any],
@@ -428,7 +457,12 @@ class Gateway:
         except ValueError as exc:
             return make_error_response("invalid_request", str(exc))
 
-        documents = await asyncio.to_thread(list_documents, self.db_path, status, limit)
+        try:
+            documents = await asyncio.to_thread(list_documents, self.db_path, status, limit)
+        except sqlite3.Error:
+            logger.exception("Failed to list documents from SQLite")
+            return make_error_response("internal_error", "Failed to list documents")
+
         logger.info("LIST from %s returned %d documents", peer, len(documents))
         return {"status": "ok", "documents": documents}
 

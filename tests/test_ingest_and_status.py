@@ -4,77 +4,32 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import io
 import os
 import signal
 import socket
 import sqlite3
 import struct
-from collections.abc import Generator
 from pathlib import Path
 from typing import Any
 
-import pypdf
 import pytest
 
 from common.config import MAX_PAGES, MAX_PDF_CHUNK, MAX_PDF_SIZE
-from common.protocol import recv_json_sync, send_frame_sync, send_json_sync
+from common.protocol import recv_json_sync, send_frame_sync
 from server.gateway import Gateway
-from tests.fakes import TempDirOcrBackend, query_tcp
-
-
-def _make_pdf_bytes(num_pages: int, *, encrypted: bool = False) -> bytes:
-    """Build a valid in-memory PDF with the requested page count."""
-    writer = pypdf.PdfWriter()
-    for _ in range(num_pages):
-        writer.add_blank_page(width=200, height=200)
-    if encrypted:
-        writer.encrypt("secret")
-    buf = io.BytesIO()
-    writer.write(buf)
-    return buf.getvalue()
-
-
-@contextlib.contextmanager
-def _open_ingest_session(
-    host: str,
-    port: int,
-    filename: str,
-    size: int,
-    lang: str = "spa",
-) -> Generator[tuple[socket.socket, dict[str, Any]]]:
-    """Open a TCP connection, send the INGEST metadata frame, and yield (sock, first_reply)."""
-    with socket.create_connection((host, port), timeout=5.0) as sock:
-        send_json_sync(
-            sock,
-            {"op": "INGEST", "filename": filename, "size": size, "lang": lang},
-        )
-        first_reply = recv_json_sync(sock)
-        yield sock, first_reply
-
-
-def _ingest_tcp(
-    host: str,
-    port: int,
-    filename: str,
-    payload: bytes,
-    lang: str = "spa",
-) -> dict[str, Any]:
-    """Perform a full INGEST handshake and chunked streaming upload over TCP."""
-    with _open_ingest_session(host, port, filename, len(payload), lang) as (sock, ready):
-        if ready.get("status") != "ready":
-            assert sock.recv(1) == b""
-            return ready
-        for offset in range(0, len(payload), MAX_PDF_CHUNK):
-            send_frame_sync(
-                sock,
-                payload[offset : offset + MAX_PDF_CHUNK],
-                max_length=MAX_PDF_CHUNK,
-            )
-        send_frame_sync(sock, b"", max_length=MAX_PDF_CHUNK)
-        reply = recv_json_sync(sock)
-        assert sock.recv(1) == b""
-        return reply
+from tests.fakes import (
+    TempDirOcrBackend,
+    query_tcp,
+)
+from tests.fakes import (
+    ingest_tcp as _ingest_tcp,
+)
+from tests.fakes import (
+    make_pdf_bytes as _make_pdf_bytes,
+)
+from tests.fakes import (
+    open_ingest_session as _open_ingest_session,
+)
 
 
 def test_ingest_happy_path_and_status_states(tmp_path: Path) -> None:

@@ -2,17 +2,77 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import socket
 import uuid
-from collections.abc import Iterable
+from collections.abc import Generator, Iterable
 from pathlib import Path
 from typing import Any
 
-from common.config import CHORD_GET_TIMEOUT
-from common.protocol import recv_json_sync, send_json_sync
+import pypdf
+
+from common.config import CHORD_GET_TIMEOUT, MAX_PDF_CHUNK
+from common.protocol import recv_json_sync, send_frame_sync, send_json_sync
 from server.backend import JobOutcome, OcrBackend, PageResult
+
+
+def make_pdf_bytes(num_pages: int, *, encrypted: bool = False, marker: bytes = b"") -> bytes:
+    """Build a valid in-memory PDF with the requested page count and optional metadata marker."""
+    writer = pypdf.PdfWriter()
+    for _ in range(num_pages):
+        writer.add_blank_page(width=200, height=200)
+    if marker:
+        writer.add_metadata({"/Subject": marker.decode("ascii")})
+    if encrypted:
+        writer.encrypt("secret")
+    buf = io.BytesIO()
+    writer.write(buf)
+    return buf.getvalue()
+
+
+@contextlib.contextmanager
+def open_ingest_session(
+    host: str,
+    port: int,
+    filename: str,
+    size: int,
+    lang: str = "spa",
+) -> Generator[tuple[socket.socket, dict[str, Any]]]:
+    """Open a TCP connection, send the INGEST metadata frame, and yield (sock, first_reply)."""
+    with socket.create_connection((host, port), timeout=5.0) as sock:
+        send_json_sync(
+            sock,
+            {"op": "INGEST", "filename": filename, "size": size, "lang": lang},
+        )
+        first_reply = recv_json_sync(sock)
+        yield sock, first_reply
+
+
+def ingest_tcp(
+    host: str,
+    port: int,
+    filename: str,
+    payload: bytes,
+    lang: str = "spa",
+) -> dict[str, Any]:
+    """Perform a full INGEST handshake and chunked streaming exchange over TCP."""
+    with open_ingest_session(host, port, filename, len(payload), lang) as (sock, ready):
+        if ready.get("status") != "ready":
+            assert sock.recv(1) == b""
+            return ready
+        for offset in range(0, len(payload), MAX_PDF_CHUNK):
+            send_frame_sync(
+                sock,
+                payload[offset : offset + MAX_PDF_CHUNK],
+                max_length=MAX_PDF_CHUNK,
+            )
+        send_frame_sync(sock, b"", max_length=MAX_PDF_CHUNK)
+        reply = recv_json_sync(sock)
+        assert sock.recv(1) == b""
+        return reply
 
 
 def query_tcp(host: str, port: int, payload: dict[str, Any]) -> dict[str, Any]:
@@ -83,6 +143,7 @@ class TempDirOcrBackend(OcrBackend):
         _atomic_write_json(
             self._job_path(chord_task_id),
             {
+                "chord_task_id": chord_task_id,
                 "doc_id": doc_id,
                 "pdf_path": str(pdf_path),
                 "total_pages": total_pages,
@@ -93,6 +154,37 @@ class TempDirOcrBackend(OcrBackend):
             },
         )
         return chord_task_id
+
+    def _update_job_state(
+        self,
+        chord_task_id: str,
+        state: str,
+        pages: list[dict[str, Any]] | None,
+        error: str | None,
+    ) -> None:
+        """Atomically update a dispatched job JSON record."""
+        job_path = self._job_path(chord_task_id)
+        data = json.loads(job_path.read_text(encoding="utf-8"))
+        data["state"] = state
+        data["pages"] = pages
+        data["error"] = error
+        _atomic_write_json(job_path, data)
+
+    def complete_job(self, chord_task_id: str, pages: list[dict[str, Any]]) -> None:
+        """Mark a dispatched job as SUCCESS with ordered page OCR results."""
+        self._update_job_state(chord_task_id, "SUCCESS", pages=pages, error=None)
+
+    def fail_job(self, chord_task_id: str, error: str) -> None:
+        """Mark a dispatched job as FAILURE with an error message."""
+        self._update_job_state(chord_task_id, "FAILURE", pages=None, error=error)
+
+    def is_aborted(self, doc_id: int) -> bool:
+        """Return whether the abort flag has been published for `doc_id`."""
+        return self._aborted_path(doc_id).exists()
+
+    def is_job_forgotten(self, chord_task_id: str) -> bool:
+        """Return whether `forget_job` removed the stored job result."""
+        return not self._job_path(chord_task_id).exists()
 
     def poll_job(self, chord_task_id: str, timeout: float = CHORD_GET_TIMEOUT) -> JobOutcome:
         """Read current job state from `state_dir`."""
