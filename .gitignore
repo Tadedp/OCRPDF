@@ -1,0 +1,34 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+
+# Entornos virtuales
+.venv/
+venv/
+env/
+
+# Testing y linters
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Variables de entorno y datos de ejecución local
+.env
+.env.*
+!.env.example
+*.db
+*.db-wal
+*.db-shm
+*.part
+data/
+
+# Sistema operativo e IDEs
+.DS_Store
+.vscode/
+.idea/
